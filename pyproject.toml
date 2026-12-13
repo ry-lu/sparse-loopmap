@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sparse-loopmap"
+version = "0.1.0"
+description = "Sparse global attention for LoopMap"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "loopmap @ git+https://github.com/facebookresearch/loopmap@535f23794c294f163a78fb93156fa8817f9c1748",
+    "torch>=2.6",
+    "triton==3.4.0",
+    "numpy",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["sparse_loopmap"]

@@ -1,0 +1,6 @@
+line-length = 80
+extend-exclude = ["*.md"]
+
+[lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]
+ignore = ["SIM117"]
