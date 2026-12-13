@@ -23,8 +23,10 @@ MAX_CLUSTERS = 800
 MIN_CLUSTER_SIZE = 2
 # at least two sampled keys per cluster, so tiny inputs still sample a tail
 MIN_BUDGET = 2
-# Lloyd steps after seeding; fewer leave outlying queries poorly clustered
-KMEANS_ITERATIONS = 4
+# cheap Lloyd steps on the seeding pool after seeding
+POOL_KMEANS_ITERATIONS = 8
+# full Lloyd steps after the pool steps, so every query gets a fitted cluster
+KMEANS_ITERATIONS = 1
 # D^2 seeding draws the seeds in 4 batches, each against the earlier batches
 SEEDING_ROUNDS = 4
 # D^2 seeding draws from 64 random queries per cluster (k-means|| oversampling)
@@ -51,14 +53,19 @@ MIN_BUDGET_PER_SPLIT = 2
 KMEANS_QUERY_BLOCK, KMEANS_CLUSTER_BLOCK = 128, 64
 # planner kernel tiles, tuned for speed
 ROW_BLOCK, MEASURE_KEY_BLOCK, SAMPLE_KEY_BLOCK = 64, 64, 32
-QUERY_TILE = 128  # query rows per sampled-attention program, tuned for speed
+# query rows per sampled-attention program, tuned for speed
+QUERY_TILE = 64
 # exact-key attention tiles and pipelining, tuned for speed
 EXACT_QUERY_BLOCK, EXACT_KEY_BLOCK, EXACT_STAGES = 128, 64, 4
+# key tile and pipelining of the exact-key attention through TMA descriptors
+TMA_EXACT_KEY_BLOCK, TMA_EXACT_STAGES = 64, 4
 # sampled-key attention tile and pipelining; slot lists pad to the tile
-SAMPLED_KEY_BLOCK, SAMPLED_STAGES = 128, 2
+SAMPLED_KEY_BLOCK, SAMPLED_STAGES = 128, 3
 NUM_WARPS = 4  # warps of every kernel
 # register cap of the sample pass, so three programs share a multiprocessor
 SAMPLE_MAX_REGISTERS = 168
+# unused packed slot: key 0, pi = +inf, so -log2(pi) = -inf after unpacking
+EMPTY_PACKED_SLOT = 0x7F800000 << 32
 # attention sums the tail mass as p @ [is_tail] on 16 columns, narrowest MMA
 TAIL_COLUMNS = tl.constexpr(16)
 # constants above, readable inside Triton kernels
@@ -251,7 +258,7 @@ def assign_to_centroids(
 
 def seed_by_distance(
     queries: torch.Tensor, num_clusters: int, generator: torch.Generator
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Batched D^2 (k-means|| style) seeds from a random query pool, each batch
     drawn ~ distance^2 to the seeds."""
     H, N, D = queries.shape
@@ -282,7 +289,7 @@ def seed_by_distance(
             [seeds, pool.gather(1, drawn[..., None].expand(-1, -1, D)).float()],
             1,
         )
-    return seeds
+    return seeds, pool
 
 
 def count_clusters(num_queries: int) -> int:
@@ -304,7 +311,14 @@ def cluster_queries(
     """Per-head k-means of q [H, N, D]: the cluster of every query and the bf16
     centroids [H * G, D]."""
     H, N, D = q.shape
-    centroids = seed_by_distance(q, count_clusters(N), generator)
+    centroids, pool = seed_by_distance(q, count_clusters(N), generator)
+    for _ in range(POOL_KMEANS_ITERATIONS):
+        _, _, sums, sizes = assign_to_centroids(pool, centroids)
+        centroids = torch.where(
+            sizes[:, None] > 0,
+            sums / sizes.clamp_min(1)[:, None],
+            centroids.reshape(-1, D),
+        ).view(H, -1, D)
     for _ in range(KMEANS_ITERATIONS):
         assignment, _, sums, sizes = assign_to_centroids(q, centroids)
         is_filled = sizes[:, None] > 0
@@ -385,8 +399,7 @@ def _sample_keys(
     V,
     THRESHOLD,
     START_OFFSET,
-    KEY_INDEX,
-    LOG_WEIGHT,
+    PACKED_SLOTS,
     REGION_START,
     REGION_END,
     MASS_GAP,
@@ -461,14 +474,22 @@ def _sample_keys(
             & (slot >= 0)
             & is_row[:, None]
         )
-        tl.store(
-            KEY_INDEX + slot_base[:, None] + slot,
-            key_ids[None, :].to(tl.int32)
-            + tl.zeros([BLOCK_ROWS, BLOCK_KEYS], tl.int32),
-            mask=is_hit,
+        # one predicated 64-bit store per hit: pi bits << 32 | key, unpacked after the pass
+        packed = (pi.to(tl.int32, bitcast=True).to(tl.int64) << 32) | key_ids[
+            None, :
+        ].to(tl.int64)
+        address = PACKED_SLOTS.to(tl.int64, bitcast=True) + (
+            slot_base[:, None] + slot
+        ) * 8
+        tl.inline_asm_elementwise(
+            "{ .reg .pred p; setp.ne.b32 p, $3, 0; "
+            "@p st.global.b64 [$1], $2; mov.b32 $0, 0; }",
+            "=r,l,l,r",
+            [address, packed, is_hit.to(tl.int32)],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
         )
-        # pi here, -log2(pi) after the pass
-        tl.store(LOG_WEIGHT + slot_base[:, None] + slot, pi, mask=is_hit)
         block_sum = fraction + tl.sum(pi_fixed, 1)
         carry = carry + (block_sum >> KERNEL_PROBABILITY_BITS)
         fraction = block_sum & KERNEL_FRACTION_MASK
@@ -586,6 +607,97 @@ def _attend_exact(
 
 
 @triton.jit
+def _attend_exact_tma(
+    Q,
+    K,
+    V,
+    OUT,
+    LOG_SUM,
+    stride_qh,
+    stride_qn,
+    stride_kh,
+    stride_kn,
+    M,
+    scale_log2,
+    exact_start,
+    exact_end,
+    BLOCK_QUERIES: tl.constexpr,
+    BLOCK_KEYS: tl.constexpr,
+    D: tl.constexpr,
+):
+    """_attend_exact with the full key blocks read by TMA descriptors and not
+    masked, then one masked tail block, with the same bits."""
+    h = tl.program_id(1).to(tl.int64)
+    query_ids = tl.program_id(0) * BLOCK_QUERIES + tl.arange(0, BLOCK_QUERIES)
+    is_query = query_ids < M
+    dims = tl.arange(0, D)
+    q = tl.load(
+        Q
+        + h * stride_qh
+        + query_ids[:, None].to(tl.int64) * stride_qn
+        + dims[None, :],
+        mask=is_query[:, None],
+        other=0.0,
+    )
+    scaled_q = (q.to(tl.float32) * scale_log2).to(q.dtype)
+    running_max = tl.full([BLOCK_QUERIES], KERNEL_MASKED_MAX, tl.float32)
+    running_sum = tl.zeros([BLOCK_QUERIES], tl.float32)
+    accumulator = tl.zeros([BLOCK_QUERIES, D], tl.float32)
+    num_keys = exact_end - exact_start
+    first_key = h * stride_kh + exact_start * stride_kn
+    key_blocks = tl.make_tensor_descriptor(
+        K + first_key,
+        shape=[num_keys, D],
+        strides=[stride_kn, 1],
+        block_shape=[BLOCK_KEYS, D],
+    )
+    value_blocks = tl.make_tensor_descriptor(
+        V + first_key,
+        shape=[num_keys, D],
+        strides=[stride_kn, 1],
+        block_shape=[BLOCK_KEYS, D],
+    )
+    full_end = (num_keys // BLOCK_KEYS) * BLOCK_KEYS
+    for start in range(0, full_end, BLOCK_KEYS):
+        x = tl.dot(scaled_q, tl.trans(key_blocks.load([start, 0])))
+        v = value_blocks.load([start, 0])
+        new_max = tl.maximum(running_max, tl.max(x, 1))
+        rescale = tl.exp2(running_max - new_max)
+        p = tl.exp2(x - new_max[:, None])
+        running_sum = running_sum * rescale + tl.sum(p, 1)
+        accumulator = tl.dot(p.to(v.dtype), v, accumulator * rescale[:, None])
+        running_max = new_max
+    if full_end < num_keys:
+        key_ids = exact_start + full_end + tl.arange(0, BLOCK_KEYS)
+        is_key = key_ids < exact_end
+        offsets = h * stride_kh + key_ids[:, None].to(tl.int64) * stride_kn
+        k = tl.load(K + offsets + dims[None, :], mask=is_key[:, None], other=0.0)
+        x = tl.where(
+            is_key[None, :], tl.dot(scaled_q, tl.trans(k)), float("-inf")
+        )
+        v = tl.load(V + offsets + dims[None, :], mask=is_key[:, None], other=0.0)
+        new_max = tl.maximum(running_max, tl.max(x, 1))
+        rescale = tl.exp2(running_max - new_max)
+        p = tl.exp2(x - new_max[:, None])
+        running_sum = running_sum * rescale + tl.sum(p, 1)
+        accumulator = tl.dot(p.to(v.dtype), v, accumulator * rescale[:, None])
+        running_max = new_max
+    has_mass = running_sum > 0
+    out = accumulator / tl.where(has_mass, running_sum, 1.0)[:, None]
+    log_sum = tl.where(
+        has_mass,
+        running_max + tl.log2(tl.where(has_mass, running_sum, 1.0)),
+        float("-inf"),
+    )
+    tl.store(
+        OUT + h * M * D + query_ids[:, None].to(tl.int64) * D + dims[None, :],
+        out,
+        mask=is_query[:, None],
+    )
+    tl.store(LOG_SUM + h * M + query_ids, log_sum, mask=is_query)
+
+
+@triton.jit
 def _attend_sampled(
     Q,
     K,
@@ -617,6 +729,7 @@ def _attend_sampled(
     BLOCK_QUERIES: tl.constexpr,
     BLOCK_KEYS: tl.constexpr,
     D: tl.constexpr,
+    HAS_EXACT: tl.constexpr = True,
 ):
     """One query tile of a (head, cluster): sampled keys from the exact-key
     softmax state, then the ratio correction."""
@@ -633,12 +746,17 @@ def _attend_sampled(
         Q + h * stride_qh + query_ids[:, None] * stride_qn + dims[None, :]
     )
     scaled_q = (q.to(tl.float32) * scale_log2).to(q.dtype)
-    # the exact part enters as weight 1 at its log-sum
-    running_max = tl.load(EXACT_LOG_SUM + h * M + query_ids)
-    running_sum = tl.full([BLOCK_QUERIES], 1.0, tl.float32)
-    accumulator = tl.load(
-        EXACT_OUT + h * M * D + query_ids[:, None] * D + dims[None, :]
-    )
+    if HAS_EXACT:
+        # the exact part enters as weight 1 at its log-sum
+        running_max = tl.load(EXACT_LOG_SUM + h * M + query_ids)
+        running_sum = tl.full([BLOCK_QUERIES], 1.0, tl.float32)
+        accumulator = tl.load(
+            EXACT_OUT + h * M * D + query_ids[:, None] * D + dims[None, :]
+        )
+    else:
+        running_max = tl.full([BLOCK_QUERIES], KERNEL_MASKED_MAX, tl.float32)
+        running_sum = tl.zeros([BLOCK_QUERIES], tl.float32)
+        accumulator = tl.zeros([BLOCK_QUERIES, D], tl.float32)
     tail_mass = tl.zeros([BLOCK_QUERIES], tl.float32)
     key_base = K + h * stride_kh
     value_base = V + h * stride_vh
@@ -685,6 +803,11 @@ def _attend_sampled(
 
 
 # ---------------------------------------------------------------- sample design
+def allocate_descriptor_scratch(size: int, alignment: int, stream) -> torch.Tensor:
+    """Global scratch Triton asks for to build device-side TMA descriptors."""
+    return torch.empty(size, device="cuda", dtype=torch.int8)
+
+
 @lru_cache(maxsize=8)
 def count_multiprocessors(device_index: int) -> int:
     """Streaming multiprocessors of a GPU."""
@@ -842,14 +965,11 @@ def draw_samples(
     the centroid's realised tail error."""
     layout, D = design.layout, keys.shape[-1]
     splits, rows = layout.num_splits, layout.num_rows
-    key_index = torch.zeros(
-        rows, design.max_keys, device=keys.device, dtype=torch.int32
-    )
-    log_weight = torch.full(
+    packed_slots = torch.full(
         (rows, design.max_keys),
-        float("inf"),
+        EMPTY_PACKED_SLOT,
         device=keys.device,
-        dtype=torch.float32,
+        dtype=torch.int64,
     )
     key_count = design.region_end[-1].clamp(0, design.max_keys).to(torch.int32)
     start_offset = torch.rand(
@@ -864,8 +984,7 @@ def draw_samples(
         values,
         design.threshold,
         start_offset,
-        key_index,
-        log_weight,
+        packed_slots,
         design.region_start,
         design.region_end,
         mass_gap,
@@ -887,6 +1006,8 @@ def draw_samples(
         num_warps=NUM_WARPS,
         maxnreg=SAMPLE_MAX_REGISTERS,
     )
+    log_weight = (packed_slots >> 32).to(torch.int32).view(torch.float32)
+    key_index = packed_slots.to(torch.int32)  # the low 32 bits
     torch.log2_(log_weight).neg_()  # pi -> -log2(pi); unused slots +inf -> -inf
     correction = RatioCorrection(
         mass_gap.sum(0), value_gap.sum(0).contiguous(), sample_mass.sum(0)
@@ -981,30 +1102,58 @@ def attend(
     planned keys and the exact keys of k, v."""
     H, M, D = q.shape
     scale_log2 = D**-0.5 * LOG2E
-    exact_out = torch.empty(H, M, D, device=q.device, dtype=torch.float32)
-    exact_log_sum = torch.empty(H, M, device=q.device, dtype=torch.float32)
-    _attend_exact[(triton.cdiv(M, EXACT_QUERY_BLOCK), H)](
-        q,
-        k,
-        v,
-        exact_out,
-        exact_log_sum,
-        q.stride(0),
-        q.stride(1),
-        k.stride(0),
-        k.stride(1),
-        v.stride(0),
-        v.stride(1),
-        M,
-        scale_log2,
-        exact_start,
-        exact_end,
-        BLOCK_QUERIES=EXACT_QUERY_BLOCK,
-        BLOCK_KEYS=EXACT_KEY_BLOCK,
-        D=D,
-        num_warps=NUM_WARPS,
-        num_stages=EXACT_STAGES,
+    has_exact = exact_end > exact_start
+    exact_out = torch.empty(
+        (H, M, D) if has_exact else (1,), device=q.device, dtype=torch.float32
     )
+    exact_log_sum = torch.empty(
+        (H, M) if has_exact else (1,), device=q.device, dtype=torch.float32
+    )
+    if has_exact and k.stride() == v.stride():
+        triton.set_allocator(allocate_descriptor_scratch)
+        _attend_exact_tma[(triton.cdiv(M, EXACT_QUERY_BLOCK), H)](
+            q,
+            k,
+            v,
+            exact_out,
+            exact_log_sum,
+            q.stride(0),
+            q.stride(1),
+            k.stride(0),
+            k.stride(1),
+            M,
+            scale_log2,
+            exact_start,
+            exact_end,
+            BLOCK_QUERIES=EXACT_QUERY_BLOCK,
+            BLOCK_KEYS=TMA_EXACT_KEY_BLOCK,
+            D=D,
+            num_warps=NUM_WARPS,
+            num_stages=TMA_EXACT_STAGES,
+        )
+    elif has_exact:
+        _attend_exact[(triton.cdiv(M, EXACT_QUERY_BLOCK), H)](
+            q,
+            k,
+            v,
+            exact_out,
+            exact_log_sum,
+            q.stride(0),
+            q.stride(1),
+            k.stride(0),
+            k.stride(1),
+            v.stride(0),
+            v.stride(1),
+            M,
+            scale_log2,
+            exact_start,
+            exact_end,
+            BLOCK_QUERIES=EXACT_QUERY_BLOCK,
+            BLOCK_KEYS=EXACT_KEY_BLOCK,
+            D=D,
+            num_warps=NUM_WARPS,
+            num_stages=EXACT_STAGES,
+        )
     tile_row, tile_query_ids, num_tiles, max_tiles = tile_queries(
         plan.assignment[:, first_query : first_query + M], plan.num_clusters
     )
@@ -1042,6 +1191,7 @@ def attend(
         BLOCK_QUERIES=QUERY_TILE,
         BLOCK_KEYS=SAMPLED_KEY_BLOCK,
         D=D,
+        HAS_EXACT=has_exact,
         num_warps=NUM_WARPS,
         num_stages=SAMPLED_STAGES,
     )

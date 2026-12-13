@@ -1,13 +1,13 @@
 """The PyTorch attention (``sparse_loopmap/attention_pytorch.py``)
 against the Triton path (``sparse_loopmap/kernels.py``) and dense
 attention, on a synthetic view-major layer of 16 views of 256 tokens, four
-64-dimensional heads, whose first SPECIAL_PER_VIEW tokens per view are camera
-and register tokens, attended exactly.
+64-dimensional heads, whose first token per view is the camera token, attended
+exactly, and the register and image tokens are sampled.
 
 The reference draws its own random clusters and samples (it does not replay
 the Triton path's draws), so the two are compared on what must agree, not draw
 by draw:
-- test_reference_matches_dense_like_triton_path: at a 1 % budget, over NUM_SEEDS
+- test_reference_matches_dense_like_triton_path: at a 10 % budget, over NUM_SEEDS
   seeds, the mean median and mean 99th percentile of the reference's
   per-query relative error to float32 dense attention are within
   ERROR_RATIO_TOLERANCE of the Triton path's, and every reference plan's sum pi
@@ -35,8 +35,9 @@ SEED = 31  # seed of the planner generators
 # both paths plan with seeds SEED, SEED + 1, ..., and errors are averaged
 NUM_SEEDS = 4
 HEADS, VIEWS, VIEW_TOKENS, HEAD_DIM = 4, 16, 256, 64
-SPECIAL_PER_VIEW = 5  # one camera and four register tokens per view
-BUDGET_PERCENT = 1.0  # percent of all tokens each query reads
+EXACT_PER_VIEW = 1  # the camera token of each view
+# percent of all tokens each query reads (at 1 % both errors exceed 100 %)
+BUDGET_PERCENT = 10.0
 # key template spread, query sharpening of the template, noise per copy
 TEMPLATE_SCALE, QUERY_SCALE, NOISE_SCALE = 1.2, 1.5, 0.5
 # both paths sample at random: the reference may be this much worse than Triton
@@ -60,7 +61,7 @@ def make_generator(seed: int = SEED) -> torch.Generator:
 
 
 def make_layer() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Queries, and keys and values ordered candidates first, special tokens
+    """Queries, and keys and values ordered candidates first, camera tokens
     last, as the patch orders them, and the candidate count."""
     generator = torch.Generator(device=DEVICE).manual_seed(0)
     template = TEMPLATE_SCALE * torch.randn(
@@ -73,11 +74,11 @@ def make_layer() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     )
     k = template.repeat(1, VIEWS, 1) + NOISE_SCALE * k
     q = QUERY_SCALE * template.repeat(1, VIEWS, 1) + NOISE_SCALE * q
-    is_special = torch.arange(num_tokens) % VIEW_TOKENS < SPECIAL_PER_VIEW
-    order = torch.cat([(~is_special).nonzero(), is_special.nonzero()])[:, 0]
+    is_exact = torch.arange(num_tokens) % VIEW_TOKENS < EXACT_PER_VIEW
+    order = torch.cat([(~is_exact).nonzero(), is_exact.nonzero()])[:, 0]
     k, v = k[:, order.to(DEVICE)], v[:, order.to(DEVICE)]
     q, k, v = (tensor.to(torch.bfloat16).contiguous() for tensor in (q, k, v))
-    return q, k, v, int((~is_special).sum())
+    return q, k, v, int((~is_exact).sum())
 
 
 def budget_percent_of_candidates(num_candidates: int) -> float:

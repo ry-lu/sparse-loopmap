@@ -113,7 +113,7 @@ def update_error(
 def make_sparse_layer(budget: float) -> loopmap_patch.SparseLayer:
     """Settings of global layer 0 at a budget fraction."""
     return loopmap_patch.SparseLayer(
-        0, loopmap_patch.PERCENT_PER_FRACTION * budget, 1 + NUM_REGISTERS
+        0, loopmap_patch.PERCENT_PER_FRACTION * budget
     )
 
 

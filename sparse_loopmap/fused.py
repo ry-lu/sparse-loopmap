@@ -345,14 +345,86 @@ def apply_mlp(mlp: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
     return mlp.fc2(activations)
 
 
+@triton.jit
+def _add_scaled_layer_norm(
+    X,
+    UPDATE,
+    GAMMA,
+    WEIGHT,
+    BIAS,
+    OUT,
+    num_rows,
+    stride_x,
+    stride_update,
+    stride_out,
+    eps,
+    C: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    """x += update * gamma in place (fp32), then LayerNorm(x) stored as bf16:
+    _add_scaled and _layer_norm in one pass over x, with the same bits."""
+    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    is_row = rows < num_rows
+    channels = tl.arange(0, C)
+    pointers = X + rows[:, None].to(tl.int64) * stride_x + channels[None, :]
+    update = tl.load(
+        UPDATE
+        + rows[:, None].to(tl.int64) * stride_update
+        + channels[None, :],
+        mask=is_row[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    x = tl.load(pointers, mask=is_row[:, None], other=0.0)
+    x = x + update * tl.load(GAMMA + channels)[None, :]
+    tl.store(pointers, x, mask=is_row[:, None])
+    centered = x - (tl.sum(x, 1) / C)[:, None]
+    inverse_std = 1.0 / tl.sqrt(tl.sum(centered * centered, 1) / C + eps)
+    weight, bias = tl.load(WEIGHT + channels), tl.load(BIAS + channels)
+    normalized = (
+        centered * inverse_std[:, None] * weight[None, :] + bias[None, :]
+    )
+    tl.store(
+        OUT + rows[:, None].to(tl.int64) * stride_out + channels[None, :],
+        normalized.to(OUT.dtype.element_ty),
+        mask=is_row[:, None],
+    )
+
+
+def add_scaled_layer_norm(
+    x: torch.Tensor,
+    update: torch.Tensor,
+    gamma: torch.Tensor,
+    norm: nn.LayerNorm,
+) -> torch.Tensor:
+    """x [M, C] fp32 += update * gamma in place, then LayerNorm(x) as bf16."""
+    num_rows, C = x.shape
+    out = torch.empty(num_rows, C, device=x.device, dtype=torch.bfloat16)
+    _add_scaled_layer_norm[(triton.cdiv(num_rows, NORM_ROW_BLOCK),)](
+        x,
+        update,
+        gamma,
+        norm.weight,
+        norm.bias,
+        out,
+        num_rows,
+        x.stride(0),
+        update.stride(0),
+        out.stride(0),
+        norm.eps,
+        C=C,
+        BLOCK_ROWS=NORM_ROW_BLOCK,
+        num_warps=NUM_WARPS,
+    )
+    return out
+
+
 def finish_block(
     block: nn.Module, x: torch.Tensor, attended: torch.Tensor
 ) -> None:
     """The rest of a block after attention, in place on x [M, C] fp32:
-    x += ls1(proj(a)), x += ls2(mlp(norm2(x)))."""
-    add_scaled_residual(x, block.attn.proj(attended), block.ls1.gamma)
-    add_scaled_residual(
-        x,
-        apply_mlp(block.mlp, layer_norm_to_bf16(x, block.norm2)),
-        block.ls2.gamma,
+    x += ls1(proj(a)), x += ls2(mlp(norm2(x))), the first residual fused into
+    norm2."""
+    hidden = add_scaled_layer_norm(
+        x, block.attn.proj(attended), block.ls1.gamma, block.norm2
     )
+    add_scaled_residual(x, apply_mlp(block.mlp, hidden), block.ls2.gamma)

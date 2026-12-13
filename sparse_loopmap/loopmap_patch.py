@@ -23,6 +23,10 @@ DEFAULT_BUDGET = 0.01
 # global layer l samples with seed SEED + l, so runs are reproducible
 SEED = 31
 PERCENT_PER_FRACTION = 100  # the kernels take the budget in percent
+# fewest sampled keys per query, so short sequences keep enough keys
+MIN_KEYS = 1000
+# the camera token, first in each view, is attended exactly and the rest sampled
+NUM_EXACT_PER_VIEW = 1
 NUM_PROJECTIONS = 3  # the qkv projection holds queries, keys and values
 # attend spans two memory chunks: fuller query tiles, peak within 1 GiB of dense
 CHUNKS_PER_ATTEND = 2
@@ -38,29 +42,27 @@ UPSTREAM_FRAME_BLOCK = memory_efficient_inference.run_frame_block_chunked
 
 @dataclass(frozen=True)
 class SparseLayer:
-    """What a global block needs to attend sparsely: its layer index, the
-    budget and the special tokens per view."""
+    """What a global block needs to attend sparsely: its layer index and the
+    budget."""
 
     layer: int
     budget_percent: float
-    num_special: int
 
 
 @lru_cache(maxsize=16)
 def order_keys(
     num_tokens: int,
     tokens_per_view: int,
-    num_special: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, int]:
-    """Position of every token among keys ordered candidates first, special
+    """Position of every token among keys ordered candidates first, camera
     tokens last; and the candidate count."""
     token_ids = torch.arange(num_tokens, device=device)
-    is_special = (token_ids % tokens_per_view) < num_special
-    order = torch.cat([token_ids[~is_special], token_ids[is_special]])
+    is_exact = (token_ids % tokens_per_view) < NUM_EXACT_PER_VIEW
+    order = torch.cat([token_ids[~is_exact], token_ids[is_exact]])
     position = torch.empty(num_tokens, device=device, dtype=torch.int32)
     position[order] = torch.arange(num_tokens, device=device, dtype=torch.int32)
-    return position, int((~is_special).sum())
+    return position, int((~is_exact).sum())
 
 
 def compute_head_strides(
@@ -149,7 +151,7 @@ def run_sparse_global_block(
     then attend and finish chunk by chunk."""
     num_tokens = tokens.shape[0]
     key_position, num_candidates = order_keys(
-        num_tokens, tokens_per_view, sparse_layer.num_special, tokens.device
+        num_tokens, tokens_per_view, tokens.device
     )
     chunks = [
         slice(start, min(start + chunk_tokens, num_tokens))
@@ -161,8 +163,12 @@ def run_sparse_global_block(
     generator = torch.Generator(device=tokens.device).manual_seed(
         SEED + sparse_layer.layer
     )
-    # the budget counts all tokens
-    budget_percent = sparse_layer.budget_percent * num_tokens / num_candidates
+    # K = budget * N over all tokens, at least MIN_KEYS, at most all candidates
+    num_keys = max(
+        sparse_layer.budget_percent / PERCENT_PER_FRACTION * num_tokens,
+        MIN_KEYS,
+    )
+    budget_percent = PERCENT_PER_FRACTION * min(1.0, num_keys / num_candidates)
     plan = kernels.make_plan(
         queries, keys, values, budget_percent, num_candidates, generator
     )
@@ -227,15 +233,12 @@ def run_fused_frame_block(
     frames_per_chunk: int,
 ) -> None:
     """A frame block in place on (frames, T, C) fp32 tokens with the fused
-    kernels, a chunk of frames at a time."""
+    kernels, a chunk of frames at a time. q, k, v are stored token-major, so
+    the attention output is already [tokens, C] without a transpose copy."""
     num_frames, tokens_per_frame, channels = frame_tokens.shape
     num_heads = block.attn.num_heads
     head_dim = channels // num_heads
-    strides = (
-        num_heads * tokens_per_frame * head_dim,
-        tokens_per_frame * head_dim,
-        head_dim,
-    )
+    strides = (tokens_per_frame * channels, head_dim, channels)
     for start in range(0, num_frames, frames_per_chunk):
         tokens = frame_tokens[start : start + frames_per_chunk].view(
             -1, channels
@@ -243,8 +246,8 @@ def run_fused_frame_block(
         projection = block.attn.qkv(layer_norm_to_bf16(tokens, block.norm1))
         shape = (
             tokens.shape[0] // tokens_per_frame,
-            num_heads,
             tokens_per_frame,
+            num_heads,
             head_dim,
         )
         q, k, v = (
@@ -255,7 +258,9 @@ def run_fused_frame_block(
             projection, block.attn, (q, k, v), strides, tokens_per_frame, rope
         )
         attended = (
-            functional.scaled_dot_product_attention(q, k, v)
+            functional.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            )
             .transpose(1, 2)
             .reshape(-1, channels)
         )
@@ -300,7 +305,7 @@ def install(model: nn.Module, budget: float = DEFAULT_BUDGET) -> nn.Module:
         setattr(
             block,
             SPARSE_LAYER_ATTRIBUTE,
-            SparseLayer(layer, budget_percent, aggregator.patch_token_start),
+            SparseLayer(layer, budget_percent),
         )
     for block in aggregator.frame_blocks:
         setattr(block, FUSED_FRAME_ATTRIBUTE, True)

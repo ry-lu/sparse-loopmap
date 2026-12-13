@@ -11,8 +11,9 @@ softmax sums are unbiased (a Horvitz-Thompson estimate).
 For the centroid this estimate's error is known exactly. Each query adds the
 centroid's error, scaled by the ratio R of its own coverage mass to the
 centroid's, to its softmax numerator and denominator (a ratio control
-variate). Camera and register tokens are always attended exactly. kernels.py
-runs the same method in Triton.
+variate). Register tokens are sampled like image tokens, and only the camera
+token of each frame is always attended exactly. kernels.py runs the same
+method in Triton.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ from .kernels import (
     MIN_BUDGET,
     MIN_DIVISOR,
     MIN_REMAINING_BUDGET,
+    POOL_KMEANS_ITERATIONS,
+    SEEDING_POOL_PER_CLUSTER,
     SUBSAMPLE_SIZE,
     count_clusters,
 )
@@ -48,34 +51,52 @@ class ReferencePlan:
     num_sampled_tail: torch.Tensor  # [H, G] number of kept coverage keys
 
 
+def lloyd_step(
+    points: torch.Tensor, centroids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One Lloyd step of per-head k-means: the cluster of every point and the
+    moved centroids. An empty cluster keeps its old centroid."""
+    num_heads, num_clusters = centroids.shape[:2]
+    assignment = torch.cdist(points, centroids).argmin(-1)
+    centroids = centroids.clone()
+    for head in range(num_heads):
+        for cluster in range(num_clusters):
+            members = points[head, assignment[head] == cluster]
+            if len(members) > 0:
+                centroids[head, cluster] = members.mean(0)
+    return assignment, centroids
+
+
 def cluster_queries(
     queries: torch.Tensor, generator: torch.Generator
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-head k-means of queries [H, N, D]: D^2 seeding, then Lloyd steps.
+    """Per-head k-means of queries [H, N, D]: D^2 seeding and cheap Lloyd
+    steps on a random pool of queries, then Lloyd steps on all queries.
     Returns the cluster of every query and the centroids [H, G, D]."""
     num_heads, num_queries, _ = queries.shape
     num_clusters = count_clusters(num_queries)
     points = queries.double()
+    pool_size = min(num_queries, SEEDING_POOL_PER_CLUSTER * num_clusters)
+    pool_ids = torch.randperm(
+        num_queries, device=queries.device, generator=generator
+    )[:pool_size]
+    pool = points[:, pool_ids]
     first = torch.randint(
-        num_queries, (num_heads,), device=queries.device, generator=generator
+        pool_size, (num_heads,), device=queries.device, generator=generator
     )
-    centroids = points[torch.arange(num_heads), first][:, None]
-    # D^2 seeding: each new seed is a query drawn ~ squared distance to seeds
+    centroids = pool[torch.arange(num_heads), first][:, None]
+    # D^2 seeding: each new seed is a pool query drawn ~ squared distance
     for _ in range(num_clusters - 1):
-        squared_distance = torch.cdist(points, centroids).min(-1).values ** 2
+        squared_distance = torch.cdist(pool, centroids).min(-1).values ** 2
         drawn = torch.multinomial(
             squared_distance.clamp_min(MIN_DIVISOR), 1, generator=generator
         )
-        new_seeds = points[torch.arange(num_heads)[:, None], drawn]
+        new_seeds = pool[torch.arange(num_heads)[:, None], drawn]
         centroids = torch.cat([centroids, new_seeds], 1)
+    for _ in range(POOL_KMEANS_ITERATIONS):
+        _, centroids = lloyd_step(pool, centroids)
     for _ in range(KMEANS_ITERATIONS):
-        assignment = torch.cdist(points, centroids).argmin(-1)
-        for head in range(num_heads):
-            for cluster in range(num_clusters):
-                members = points[head, assignment[head] == cluster]
-                # an empty cluster keeps its old centroid
-                if len(members) > 0:
-                    centroids[head, cluster] = members.mean(0)
+        assignment, centroids = lloyd_step(points, centroids)
     return assignment, centroids
 
 
@@ -163,8 +184,8 @@ def plan_sparse_attention(
     generator: torch.Generator,
 ) -> ReferencePlan:
     """Clusters, kept keys and corrections for q, k, v [H, N, D]. The first
-    num_candidates keys can be sampled. The keys after them (camera and
-    register tokens) are always attended."""
+    num_candidates keys can be sampled. The keys after them (camera tokens)
+    are always attended."""
     budget = round(budget_percent / PERCENT * num_candidates)
     budget = min(num_candidates, max(MIN_BUDGET, budget))
     assignment, centroids = cluster_queries(queries, generator)
